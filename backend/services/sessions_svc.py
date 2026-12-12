@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import draft_guard
 from services.policy import validate_status
 
 _NUM = ('part_size', 'declared_parts')
@@ -44,13 +45,22 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['session_no', 'bucket_code', 'object_key', 'part_size', 'declared_parts', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO shard_session (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
+    with draft_guard.WRITE_LOCK:
+        # 草稿桶门闩：未定稿桶不得建立正式分片会话。
+        draft_guard.ensure_bucket_active(str(data.get("bucket_code") or ""), scene="分片会话")
+        with connect() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM shard_session WHERE session_no=? LIMIT 1",
+                (data.get("session_no"),),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"会话号 {data.get('session_no')} 已存在，禁止重复建会")
+            cur = conn.execute(
+                "INSERT INTO shard_session (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                values,
+            )
+            conn.commit()
+            item_id = int(cur.lastrowid)
     audit("shard_session", item_id, "create", "分片会话写入", actor)
     item = get_item(item_id)
     if not item:
@@ -62,15 +72,18 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("shard_session", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    with draft_guard.WRITE_LOCK:
+        old = get_item(item_id)
+        if not old:
+            raise ValueError("记录不存在")
+        if str(old.get("status") or "") == status:
+            return old
+        with connect() as conn:
+            conn.execute(
+                "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("shard_session", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -84,11 +97,21 @@ def summarize() -> dict[str, Any]:
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    shardable_codes = set(draft_guard.shardable_codes())
+    draft_codes = set(draft_guard.draft_codes())
+    # 会话对账：只统计挂在在册非草稿桶上的会话，草稿桶上的会话一律不算可承载。
+    shardable_sessions = [r for r in rows if str(r.get("bucket_code") or "") in shardable_codes]
+    draft_sessions = [r for r in rows if str(r.get("bucket_code") or "") in draft_codes]
     return {
         "title": "分片会话",
         "table": "shard_session",
         "total": len(rows),
         "by_status": by_status,
+        "shardable_bucket_count": draft_guard.guard_bundle()["shardable_count"],
+        "shardable_codes": sorted(shardable_codes),
+        "shardable_session_count": len(shardable_sessions),
+        "draft_bucket_codes": sorted(draft_codes),
+        "draft_blocked_session_count": len(draft_sessions),
     }
 
 

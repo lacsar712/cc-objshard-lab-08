@@ -115,6 +115,15 @@ th, td { border-bottom: 1px solid var(--line); padding: 8px; text-align: left; f
 }
 .chip.warn { background: #ffe4e6; color: #9f1239; }
 .chip.ok { background: #dcfce7; color: #166534; }
+tr.row-draft { background: #fff7ed; }
+tr.row-draft td:first-child::after { content: " · 草稿禁入"; color: #9f1239; font-weight: 700; font-size: .8rem; }
+tr.row-shadow { background: #fef2f2; }
+tr.row-shadow td:first-child::after { content: " · 影子"; color: #9f1239; font-weight: 700; font-size: .8rem; }
+.guard-box { border-left: 4px solid var(--indigo); }
+.guard-warn { color: var(--danger); font-weight: 600; }
+.guard-ok { color: #166534; }
+.guard-rules { margin: 6px 0 0; padding-left: 18px; font-size: .86rem; color: var(--indigo-d); }
+.guard-rules li { margin: 2px 0; }
 @media (max-width: 720px) {
   .os-main { padding: 14px 10px 24px; }
   .os-top { justify-content: flex-start; }

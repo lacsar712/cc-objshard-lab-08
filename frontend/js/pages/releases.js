@@ -4,11 +4,12 @@
   const title = "出站签发";
   async function refresh() {
     const rows = await OS.get(api);
-    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "sign_no"]);
+    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "sign_no", "merge_no", "bucket_code", "is_shadow", "shadow_reason"]);
     const sum = await OS.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");
     document.getElementById("checks-box").textContent = "已跑 " + chk.checks + " 项核对\n" + (chk.sample || []).join("\n");
+    await OS.renderDraftGuard("draft-guard-box");
   }
   function bind() {
     OS.wireChrome();
@@ -19,6 +20,7 @@
         const fd = new FormData(ev.target);
         const body = {};
         fd.forEach((value, key) => { body[key] = value; });
+        // 入口由后端门闩关死：草稿桶/未登记合并边会返回 400，错误直接展示。
         await OS.post(api, body);
         OS.flash(title + "已写入", false);
         ev.target.reset();

@@ -4,11 +4,12 @@
   const title = "桶册登记";
   async function refresh() {
     const rows = await OS.get(api);
-    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "bucket_code"]);
+    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "bucket_code", "is_draft", "shardable", "entry_hint"]);
     const sum = await OS.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");
     document.getElementById("checks-box").textContent = "已跑 " + chk.checks + " 项核对\n" + (chk.sample || []).join("\n");
+    await OS.renderDraftGuard("draft-guard-box");
   }
   function bind() {
     OS.wireChrome();

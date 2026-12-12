@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import draft_guard
 from services.policy import validate_status
 
 _NUM = ('quota_gb',)
@@ -16,7 +17,18 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM bucket_book ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+    items = [dict(r) for r in rows]
+    for row in items:
+        # 一锤定音：草稿标记与可分片标记严禁并写。
+        is_draft = str(row.get("status") or "") == draft_guard.DRAFT_STATUS
+        row["is_draft"] = is_draft
+        row["shardable"] = not is_draft
+        row["entry_hint"] = (
+            "草稿桶禁入：未转正前不可建分片会话、不可签发出站票据"
+            if is_draft
+            else "正式桶：可承载分片会话与出站签发"
+        )
+    return items
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
@@ -44,13 +56,20 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['bucket_code', 'region_code', 'quota_gb', 'storage_class', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO bucket_book (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
+    with draft_guard.WRITE_LOCK:
+        with connect() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM bucket_book WHERE bucket_code=? LIMIT 1",
+                (data.get("bucket_code"),),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"桶代号 {data.get('bucket_code')} 已在册，禁止重复登记")
+            cur = conn.execute(
+                "INSERT INTO bucket_book (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                values,
+            )
+            conn.commit()
+            item_id = int(cur.lastrowid)
     audit("bucket_book", item_id, "create", "桶册登记写入", actor)
     item = get_item(item_id)
     if not item:
@@ -62,15 +81,19 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("bucket_book", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE bucket_book SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    with draft_guard.WRITE_LOCK:
+        old = get_item(item_id)
+        if not old:
+            raise ValueError("记录不存在")
+        if str(old.get("status") or "") == status:
+            # 并发重复推同档时幂等返回现行主行，不制造互相覆盖的审计噪声。
+            return old
+        with connect() as conn:
+            conn.execute(
+                "UPDATE bucket_book SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("bucket_book", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -84,11 +107,17 @@ def summarize() -> dict[str, Any]:
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    draft_rows = [row for row in rows if row.get("is_draft")]
+    shardable_rows = [row for row in rows if row.get("shardable")]
     return {
         "title": "桶册登记",
         "table": "bucket_book",
         "total": len(rows),
         "by_status": by_status,
+        "draft_count": len(draft_rows),
+        "draft_codes": [str(r.get("bucket_code") or "") for r in draft_rows],
+        "shardable_count": len(shardable_rows),
+        "shardable_codes": [str(r.get("bucket_code") or "") for r in shardable_rows],
     }
 
 

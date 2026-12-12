@@ -126,8 +126,11 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    conn = sqlite3.connect(db_path(), timeout=10.0)
     conn.row_factory = sqlite3.Row
+    # 并发写口已由进程内写锁串行化；busy_timeout 再兜一层数据库级锁等待，
+    # 避免批量灌入/在线切流压测时出现 “database is locked” 硬失败。
+    conn.execute("PRAGMA busy_timeout=10000")
     return conn
 
 

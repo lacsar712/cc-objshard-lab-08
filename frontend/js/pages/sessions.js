@@ -4,11 +4,12 @@
   const title = "分片会话";
   async function refresh() {
     const rows = await OS.get(api);
-    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "session_no"]);
+    OS.renderTable(document.getElementById("data-table"), rows.items || [], ["id", "status", "session_no", "bucket_code"]);
     const sum = await OS.get(api + "/summary");
     document.getElementById("summary-box").textContent = JSON.stringify(sum, null, 2);
     const chk = await OS.get(api + "/checks");
     document.getElementById("checks-box").textContent = "已跑 " + chk.checks + " 项核对\n" + (chk.sample || []).join("\n");
+    await OS.renderDraftGuard("draft-guard-box");
   }
   function bind() {
     OS.wireChrome();
@@ -19,6 +20,11 @@
         const fd = new FormData(ev.target);
         const body = {};
         fd.forEach((value, key) => { body[key] = value; });
+        const guard = await OS.get("/api/draft/guard");
+        if ((guard.draft_codes || []).indexOf(String(body.bucket_code || "").trim()) >= 0) {
+          OS.flash("草稿桶 " + body.bucket_code + " 禁入：未转正前不能建立正式分片会话，入口已关死", true);
+          return;
+        }
         await OS.post(api, body);
         OS.flash(title + "已写入", false);
         ev.target.reset();

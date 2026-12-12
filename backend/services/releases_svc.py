@@ -5,18 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import draft_guard
 from services.policy import validate_status
 
 _NUM = ()
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
-    with connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM outbound_sign ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    # 逐行标注正式/影子，前端据此禁推与对账；影子签发不计入正式出站凭证。
+    return draft_guard.list_releases_classified(limit)
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
@@ -44,13 +41,32 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['sign_no', 'merge_no', 'signer', 'ticket', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO outbound_sign (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
+    with draft_guard.WRITE_LOCK:
+        # 草稿桶门闩：沿 合并→ETag链→会话 回溯到的桶必须在册且非草稿。
+        draft_guard.ensure_release_edge(data)
+        with connect() as conn:
+            dup_sign = conn.execute(
+                "SELECT * FROM outbound_sign WHERE sign_no=? ORDER BY id DESC LIMIT 1",
+                (data.get("sign_no"),),
+            ).fetchone()
+            if dup_sign:
+                # 同一签发号的并发重复请求幂等返回现行主行，不新开影子行。
+                audit("outbound_sign", int(dup_sign["id"]), "create-dup", "并发重复签发已串行吸收", actor)
+                return dict(dup_sign)
+            dup_merge = conn.execute(
+                "SELECT * FROM outbound_sign WHERE merge_no=? ORDER BY id DESC LIMIT 1",
+                (data.get("merge_no"),),
+            ).fetchone()
+            if dup_merge:
+                raise ValueError(
+                    f"合并主行 {data.get('merge_no')} 已有现行签发 {dup_merge['sign_no']}，禁止双开"
+                )
+            cur = conn.execute(
+                "INSERT INTO outbound_sign (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                values,
+            )
+            conn.commit()
+            item_id = int(cur.lastrowid)
     audit("outbound_sign", item_id, "create", "出站签发写入", actor)
     item = get_item(item_id)
     if not item:
@@ -62,15 +78,18 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not status:
         raise ValueError("状态不能为空")
     validate_status("outbound_sign", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE outbound_sign SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    with draft_guard.WRITE_LOCK:
+        old = get_item(item_id)
+        if not old:
+            raise ValueError("记录不存在")
+        if str(old.get("status") or "") == status:
+            return old
+        with connect() as conn:
+            conn.execute(
+                "UPDATE outbound_sign SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("outbound_sign", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -79,16 +98,21 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 
 
 def summarize() -> dict[str, Any]:
-    rows = list_items(500)
+    rows = draft_guard.list_releases_classified(500)
     by_status: dict[str, int] = {}
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    shadows = [row for row in rows if row.get("is_shadow")]
+    formal = [row for row in rows if not row.get("is_shadow")]
     return {
         "title": "出站签发",
         "table": "outbound_sign",
         "total": len(rows),
         "by_status": by_status,
+        "formal_count": len(formal),
+        "shadow_count": len(shadows),
+        "shadow_sign_nos": [str(r.get("sign_no") or "") for r in shadows],
     }
 
 

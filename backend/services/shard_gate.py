@@ -31,11 +31,13 @@ def snapshot(ref: str = "") -> dict[str, Any]:
             detail += " · 引用=" + ref
         checks.append({"title": key, "ok": ok, "detail": detail})
     from services.rules import rules_bundle
+    from services import draft_guard
 
     return {
         "ref": ref,
         "pages": out,
         "rules": rules_bundle(),
+        "draft_guard": draft_guard.guard_bundle(),
         "readiness": {"summary_zh": "分片完整性链齐套概览", "checks": checks},
     }
 
@@ -108,6 +110,26 @@ def triage() -> dict[str, Any]:
             ).fetchone()["c"]
         if bad:
             items.append({"kind": "链上异常", "ref": title, "text": f"有{bad}条异常状态"})
+    # 草稿桶禁入提示：三页共用同一份门闩口径。
+    from services import draft_guard
+
+    guard = draft_guard.guard_bundle()
+    for code in guard["draft_codes"]:
+        items.append(
+            {
+                "kind": "草稿",
+                "ref": code,
+                "text": "草稿桶禁入：未转正前不可建分片会话、不可签发出站票据，不计入可分片范围",
+            }
+        )
+    for sign in guard["shadow_signs"]:
+        items.append(
+            {
+                "kind": "影子签发",
+                "ref": str(sign.get("sign_no") or ""),
+                "text": str(sign.get("shadow_reason") or "影子签发不得作为正式出站凭证"),
+            }
+        )
     items.extend(_review_sessions())
     from services.rules import all_rule_entries
 

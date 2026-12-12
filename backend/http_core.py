@@ -102,6 +102,15 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             return _finish(json_bytes({"error": "未登录"}, 401))
         return _finish(json_bytes(policy_bundle()))
 
+    if method == "GET" and path == "/api/draft/guard":
+        try:
+            require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        from services import draft_guard
+
+        return _finish(json_bytes(draft_guard.guard_bundle()))
+
     from services import GATE_MOD
 
     gate = import_module(f"services.{GATE_MOD}")
@@ -140,7 +149,15 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         payload = body or {}
         action = path.rsplit("/", 1)[-1]
         if action == "open":
-            result = shard_core.new_upload_id(str(payload.get("bucket") or ""), str(payload.get("object_key") or ""))
+            from services import draft_guard
+
+            try:
+                # 正式分片会话的第一道门闩：草稿桶/未登记桶一律不得开流。
+                draft_guard.ensure_bucket_active(str(payload.get("bucket") or ""), scene="分片会话开流")
+            except draft_guard.DraftBucketError as exc:
+                result = {"status": "失败", "reason": str(exc)}
+            else:
+                result = shard_core.new_upload_id(str(payload.get("bucket") or ""), str(payload.get("object_key") or ""))
         elif action == "accept":
             hx = str(payload.get("hex") or "")
             try:
